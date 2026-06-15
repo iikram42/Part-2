@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    if (arg == "-n" || arg == "--no-ui") {
+    if (arg == "-n" || arg == "--no-ui" || arg == "--no-gui") {
       show_ui = false;
     } else if ((arg == "-r" || arg == "--total_rows") && i + 1 < argc) {
       total_rows = std::stoi(argv[++i]);

@@ -45,7 +45,10 @@ GameOfLife::GameOfLife(int global_rows, int global_cols)
               << std::endl;
   }
 
-  int periods[2] = {0, 0};
+  // Periodic (toroidal) boundary conditions: both dimensions wrap around so
+  // that the right edge of the global grid 'sees' the left edge (and top/bottom
+  // likewise). This is what makes MPI_Cart_shift return wrap-around neighbors.
+  int periods[2] = {1, 1};
   int reorder = 1;
 
   MPI_Cart_create(MPI_COMM_WORLD, 2, dims_, periods, reorder, &cart_comm_);
@@ -97,10 +100,14 @@ void GameOfLife::step() { local_game_->step(); }
 void GameOfLife::output_to_file(const std::string &filename) {
   /*
    * Write the final output to a file.
-   * TODO works for one process, but requires a small change for parallel
-   * implementation.
+   * All ranks must participate in gather_full_grid() (it contains the matching
+   * MPI_Send/MPI_Recv calls), but only rank 0 ends up holding the assembled
+   * global grid, so only rank 0 writes the single "output.txt".
    */
   gather_full_grid();
+  if (mpi_rank_ != 0) {
+    return;
+  }
   std::ofstream outfile(filename);
   if (!outfile) {
     throw std::runtime_error("Failed to open output file: " + filename);

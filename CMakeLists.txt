@@ -6,10 +6,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(ENABLE_DEBUG "Enable debug logging" OFF)
 
-if (ENABLE_DEBUG)
-    target_compile_definitions(game_of_life PRIVATE DEBUG)
-endif ()
-
 # Find SFML (version 3.x assumed)
 # find_package(SFML 3 COMPONENTS Graphics Window System REQUIRED)
 include(FetchContent)
@@ -33,6 +29,13 @@ add_executable(game_of_life
 
 # Include directories (assuming headers are in same folder as sources)
 target_include_directories(game_of_life PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# Enable the DEBUG_LOG output (see src/Logger.h) when configured with
+# -DENABLE_DEBUG=on. This must come after add_executable(), because
+# target_compile_definitions() requires the target to already exist.
+if (ENABLE_DEBUG)
+    target_compile_definitions(game_of_life PRIVATE DEBUG)
+endif ()
 
 # Enable all warnings and threat warnings as errors!
 #target_compile_options(game_of_life PRIVATE -Wall -Wextra -Wpedantic -Werror)
