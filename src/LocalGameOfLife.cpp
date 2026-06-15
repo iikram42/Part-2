@@ -10,7 +10,6 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
-#include <vector>
 
 LocalGameOfLife::LocalGameOfLife(int local_rows, int local_cols,
                                  MPI_Comm cart_comm, int halo_size)
@@ -38,29 +37,22 @@ LocalGameOfLife::LocalGameOfLife(int local_rows, int local_cols,
   // nbr_x_ are all neighbor ranks (==subgrids) in all 4 directions in 2D,
   // expressed via North, South, East, West.
   //
-  // MPI_Cart_shift(comm, direction, disp, &rank_source, &rank_dest) returns the
-  // rank that is 'disp' steps below (source) and above (dest) us along a given
-  // dimension. Dimension 0 is the row direction (North/South), dimension 1 is
-  // the column direction (West/East). Because the Cartesian communicator was
-  // created with periodic boundaries, these wrap around at the global edges.
-  // With a single process (mpirun -n 1) every neighbor is rank 0 itself, which
-  // -- combined with exchange_halos() -- still yields the correct periodic
-  // (toroidal) behavior, because the process exchanges its own edges with
-  // itself.
-  MPI_Cart_shift(cart_comm_, 0, 1, &nbr_n_, &nbr_s_);
-  MPI_Cart_shift(cart_comm_, 1, 1, &nbr_w_, &nbr_e_);
+  // TODO: Implement correct neighbor ranks for each process and do not hardcode
+  // it like in the example! Use
+  // TODO  MPI_Cart_shift (more convenient) or calculate them manually using
+  // dimensions and ranks. Currently all are set to rank 0, this means 0 is its
+  // own neighbor in all directions! When you only use one MPI process (mpirun
+  // -n 1) and after implementing exchange_halo() this would even work for the
+  // periodic boundary conditions! Try to understand why!
+  nbr_n_ = 0;
+  nbr_s_ = 0;
+  nbr_w_ = 0;
+  nbr_e_ = 0;
 
   // Setup of current and next grid for Game Of Life. Check any web tutorial or
-  // the wikipedia page for why two grids are used. The grid is enlarged by the
-  // halo region on all four sides (halo_size_ cells per side), so the actual
-  // owned cells live in the interior block
-  // [halo_size_, halo_size_ + local_rows_) x [halo_size_, halo_size_ +
-  // local_cols_) and the surrounding halo holds copies of the neighbors' edge
-  // cells after exchange_halos().
-  current_grid_ = Eigen::MatrixXi::Zero(local_rows_ + 2 * halo_size_,
-                                        local_cols_ + 2 * halo_size_);
-  next_grid_ = Eigen::MatrixXi::Zero(local_rows_ + 2 * halo_size_,
-                                     local_cols_ + 2 * halo_size_);
+  // the wikipedia page for why two grids are used.
+  current_grid_ = Eigen::MatrixXi::Zero(local_rows_, local_cols_);
+  next_grid_ = Eigen::MatrixXi::Zero(local_rows_, local_cols_);
 }
 
 void LocalGameOfLife::randomize(double alive_prob) {
@@ -81,19 +73,19 @@ void LocalGameOfLife::randomize(double alive_prob) {
 int LocalGameOfLife::count_alive_neighbors(int r, int c) const {
   /*
    * Method to count current alive neighbours based on the current grid and
-   * returning the count. (r, c) is an interior cell index (already offset by
-   * halo_size_). Because exchange_halos() has filled the halo region with the
-   * neighboring processes' edge cells, we can index the 8 surrounding cells
-   * directly -- no modulo wrap-around is needed anymore. The periodicity of the
-   * Game Of Life is now provided by MPI (toroidal Cartesian topology + halo
-   * exchange) instead of the modulo arithmetic used in the sequential case.
+   * returning the count. Be careful, this method implements the periodic
+   * boundary condition for the sequential case (how?), but this will not be
+   * working anymore with the parallel version and a halo region!
+   * TODO: Adapt this method to work with the Halo region!
    */
   int count = 0;
   for (int dr = -1; dr <= 1; ++dr) {
+    int row = (r + dr + local_rows_) % local_rows_;
     for (int dc = -1; dc <= 1; ++dc) {
+      int col = (c + dc + local_cols_) % local_cols_;
       if (dr == 0 && dc == 0)
         continue;
-      if (current_grid_(r + dr, c + dc) != 0)
+      if (current_grid_(row, col) != 0)
         ++count;
     }
   }
@@ -107,93 +99,19 @@ void LocalGameOfLife::exchange_halos() {
                     << ", S=" << nbr_s_ << ", W=" << nbr_w_ << ", E=" << nbr_e_
                     << std::endl);
 
-  // Halo exchange using blocking point-to-point communication (MPI_Sendrecv).
-  // Only the four cardinal neighbors (N/S/W/E) are contacted -- no broadcast
-  // and no communication to unrelated processes.
-  //
-  // The exchange is done in two phases. The order matters: by doing the
-  // horizontal (West/East) exchange first and then sending FULL-WIDTH rows in
-  // the vertical (North/South) phase, the diagonal-corner cells are filled
-  // automatically via two cardinal hops. This is exactly why a halo of width 2
-  // lets us avoid any explicit diagonal-neighbor communication.
-  //
-  // Eigen matrices are column-major, so neither a full row nor an arbitrary
-  // sub-block is contiguous in memory. We therefore pack the cells to send into
-  // contiguous std::vector buffers and unpack the received cells afterwards.
-  const int h = halo_size_;
-  const int total_cols = local_cols_ + 2 * h; // == current_grid_.cols()
-
-  // ---------- Phase 1: West <-> East (exchange h columns) ----------
-  // Buffers hold h columns of height local_rows_ (interior rows only).
-  const int col_count = local_rows_ * h;
-  std::vector<int> send_left(col_count), recv_left(col_count);
-  std::vector<int> send_right(col_count), recv_right(col_count);
-
-  for (int j = 0; j < h; ++j) {
-    for (int i = 0; i < local_rows_; ++i) {
-      // Leftmost interior columns [h, 2h) -> sent to the West neighbor.
-      send_left[j * local_rows_ + i] = current_grid_(h + i, h + j);
-      // Rightmost interior columns [local_cols_, local_cols_ + h) -> East.
-      send_right[j * local_rows_ + i] = current_grid_(h + i, local_cols_ + j);
-    }
-  }
-
-  // Send our left columns to West, receive East neighbor's left columns into
-  // our right halo.
-  MPI_Sendrecv(send_left.data(), col_count, MPI_INT, nbr_w_, 0,
-               recv_right.data(), col_count, MPI_INT, nbr_e_, 0, cart_comm_,
-               &status);
-  // Send our right columns to East, receive West neighbor's right columns into
-  // our left halo.
-  MPI_Sendrecv(send_right.data(), col_count, MPI_INT, nbr_e_, 1,
-               recv_left.data(), col_count, MPI_INT, nbr_w_, 1, cart_comm_,
-               &status);
-
-  for (int j = 0; j < h; ++j) {
-    for (int i = 0; i < local_rows_; ++i) {
-      // Right halo columns [local_cols_ + h, local_cols_ + 2h).
-      current_grid_(h + i, local_cols_ + h + j) =
-          recv_right[j * local_rows_ + i];
-      // Left halo columns [0, h).
-      current_grid_(h + i, j) = recv_left[j * local_rows_ + i];
-    }
-  }
-
-  // ---------- Phase 2: North <-> South (exchange h full-width rows) ----------
-  // Rows span the full width (including the left/right halo just filled in
-  // phase 1), so the diagonal corners are carried along for free.
-  const int row_count = h * total_cols;
-  std::vector<int> send_top(row_count), recv_top(row_count);
-  std::vector<int> send_bottom(row_count), recv_bottom(row_count);
-
-  for (int i = 0; i < h; ++i) {
-    for (int j = 0; j < total_cols; ++j) {
-      // Top interior rows [h, 2h) -> sent to the North neighbor.
-      send_top[i * total_cols + j] = current_grid_(h + i, j);
-      // Bottom interior rows [local_rows_, local_rows_ + h) -> South.
-      send_bottom[i * total_cols + j] = current_grid_(local_rows_ + i, j);
-    }
-  }
-
-  // Send our top rows to North, receive South neighbor's top rows into our
-  // bottom halo.
-  MPI_Sendrecv(send_top.data(), row_count, MPI_INT, nbr_n_, 2,
-               recv_bottom.data(), row_count, MPI_INT, nbr_s_, 2, cart_comm_,
-               &status);
-  // Send our bottom rows to South, receive North neighbor's bottom rows into
-  // our top halo.
-  MPI_Sendrecv(send_bottom.data(), row_count, MPI_INT, nbr_s_, 3,
-               recv_top.data(), row_count, MPI_INT, nbr_n_, 3, cart_comm_,
-               &status);
-
-  for (int i = 0; i < h; ++i) {
-    for (int j = 0; j < total_cols; ++j) {
-      // Bottom halo rows [local_rows_ + h, local_rows_ + 2h).
-      current_grid_(local_rows_ + h + i, j) = recv_bottom[i * total_cols + j];
-      // Top halo rows [0, h).
-      current_grid_(i, j) = recv_top[i * total_cols + j];
-    }
-  }
+  // TODO This is the main challenge of the project! You must implement the halo
+  // exchange logic using MPI Here are some hints:
+  // * Memory layout is critical to this task! Both rows and columns may not
+  // have a contiguous layout, even
+  //   as Eigen::Matrix (think about why! It is related to the Halo region!)
+  // * Eigen::Matrix has column major order by default
+  // * You may need to use temporary buffers (std::vector or eigen::Matrix) with
+  // the correct size and memory layout!
+  // * To simplify your life, you may think about exchanging single rows /
+  // columns for the Halo instead of two
+  //   at once. When you start implementing a Halo size 1, you'll still get an
+  //   almost correct simulation. Only for the corners of each local grid a halo
+  //   size 1 will break down. Why?
 }
 
 void LocalGameOfLife::print_matrix(const Eigen::MatrixXi &matrix) {
